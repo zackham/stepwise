@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Run a paired Git task and leave review decisions with the operator."""
+
+import json
+import os
+import sys
+from pathlib import Path
+from uuid import UUID
+
+
+def start(client, request_id):
+    runner = os.environ["HEXAGON_RUNNER_ID"]
+    workspace = os.environ["HEXAGON_WORKSPACE"]
+    task = os.environ["HEXAGON_TASK"]
+    if not any(
+        profile["id"] == task and profile.get("delivery") and profile["mode"] == "git"
+        for device in client.list_runners()["runners"]
+        if device["id"] == runner
+        and device["workspace_ref"] == workspace
+        and device["status"] not in ("revoked", "expired")
+        for profile in device["tasks"]
+    ):
+        sys.exit("Choose a paired Git task with delivery enabled.")
+
+    run = client.track("stepwise", str(UUID(request_id)), workspace=workspace)
+    # A retry after a lost response must use the original run and action.
+    actions = client.runner_actions(run.id)["actions"]
+    previous = next((a for a in actions if a["action_id"] == "review"), None)
+    if previous:
+        if previous["runner_id"] != runner or previous["task"] != task:
+            sys.exit("This request belongs to a different runner or task.")
+    elif actions:
+        sys.exit("This run already has an unrelated action.")
+    else:
+        client.dispatch_action(run.id, runner_id=runner, task=task, action_id="review")
+    return {"run_id": run.id}
+
+
+def check(client, run_id):
+    state = client.external_run(run_id)["state"]
+    if state in ("completed", "failed", "cancelled"):
+        return {"run_id": run_id, "state": state}
+    # No stdout keeps the poll suspended.
+
+
+def main(command):
+    if command == "--manifest":
+        return {"name": "hexagon", "description": "Wait for a remote Git review"}
+    if command not in ("start", "check", "finish"):
+        sys.exit("Usage: stepwise-hexagon start|check|finish")
+
+    inputs = json.loads(Path(os.environ["JOB_ENGINE_INPUTS"]).read_text())
+    if command == "finish":
+        # A nonzero poll check would retry even after a rejection.
+        if inputs["state"] != "completed":
+            sys.exit("The remote review did not complete. Check the run in Hexagon.")
+        return {"run_id": inputs["run_id"], "state": "completed"}
+
+    from hexagon import Hexagon, HexagonError
+
+    try:
+        client = Hexagon.local(timeout=10)
+        if command == "start":
+            return start(client, inputs["request_id"])
+        return check(client, inputs["run_id"])
+    except HexagonError:
+        sys.exit("Hexagon refused the request. Check the run and task permissions.")
+
+
+if __name__ == "__main__":
+    try:
+        result = main(sys.argv[1] if len(sys.argv) == 2 else "")
+    except ImportError:
+        sys.exit("Install hexagon-agent-sdk in the extension's Python environment.")
+    except (OSError, RuntimeError, KeyError, ValueError, TypeError):
+        sys.exit("Check the job inputs, runner settings and local Hexagon connection.")
+    if result:
+        print(json.dumps(result))
