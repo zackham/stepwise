@@ -1,0 +1,25 @@
+name: remote-review
+author: Mikhail
+description: Run a paired Git task and wait for the reviewer's decision.
+steps:
+  dispatch:
+    run: stepwise-hexagon start
+    inputs:
+      request_id: $job.request_id
+    outputs: [run_id]
+
+  watch:
+    executor: poll
+    check_command: stepwise-hexagon check
+    interval_seconds: 5
+    prompt: "Review the patch and choose what to do with it in Hexagon."
+    inputs:
+      run_id: dispatch.run_id
+    outputs: [run_id, state]
+
+  finish:
+    run: stepwise-hexagon finish
+    inputs:
+      run_id: watch.run_id
+      state: watch.state
+    outputs: [run_id, state]
